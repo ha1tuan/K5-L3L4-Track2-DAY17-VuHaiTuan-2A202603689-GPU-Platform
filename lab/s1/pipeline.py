@@ -55,10 +55,11 @@ class ParcelNet(torchvision.models.ResNet):
 
     def forward(self, x):
         if x.dtype == torch.uint8:
-            x = x.permute(0, 3, 1, 2).float()
-            x = F.interpolate(x, size=(IMAGE_SIZE, IMAGE_SIZE), mode="bilinear", align_corners=False)
-            x = x.round_().clamp_(0, 255)                      # PIL returns uint8 after resize
-            x = (x - self.mean) / self.std
+            with torch.autocast(device_type=x.device.type, enabled=False):   # preprocess stays fp32
+                x = x.permute(0, 3, 1, 2).float()
+                x = F.interpolate(x, size=(IMAGE_SIZE, IMAGE_SIZE), mode="bilinear", align_corners=False)
+                x = x.round_().clamp_(0, 255)                  # PIL returns uint8 after resize
+                x = (x - self.mean) / self.std
         return super().forward(x)
 
 
@@ -88,12 +89,16 @@ def infer_loader():
 def train_one_epoch(model, opt, loader, device) -> list[float]:
     model.train()
     losses = []
+    use_amp = device.type == "cuda"                          # fp16 tensor cores on T4
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     for step, (x, y) in enumerate(loader):
         x, y = x.to(device), y.to(device)
-        loss = F.cross_entropy(model(x), y)
+        with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+            loss = F.cross_entropy(model(x), y)
         opt.zero_grad()
-        loss.backward()
-        opt.step()
+        scaler.scale(loss).backward()
+        scaler.step(opt)
+        scaler.update()
         losses.append(loss.item())
         if step % 100 == 0:
             print(f"  step {step:4d}  loss {np.mean(losses[-100:]):.3f}")
@@ -106,4 +111,5 @@ def prepare_for_inference(model, device):
 
 @torch.no_grad()
 def infer_step(model, x):
-    return model(x)
+    with torch.autocast(device_type=x.device.type, dtype=torch.float16, enabled=x.device.type == "cuda"):
+        return model(x)
