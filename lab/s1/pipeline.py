@@ -60,11 +60,12 @@ class ParcelNet(torchvision.models.ResNet):
                 x = F.interpolate(x, size=(IMAGE_SIZE, IMAGE_SIZE), mode="bilinear", align_corners=False)
                 x = x.round_().clamp_(0, 255)                  # PIL returns uint8 after resize
                 x = (x - self.mean) / self.std
+        x = x.contiguous(memory_format=torch.channels_last)
         return super().forward(x)
 
 
 def build_model() -> torch.nn.Module:
-    return ParcelNet(num_classes=10)
+    return ParcelNet(num_classes=10).to(memory_format=torch.channels_last)   # NHWC weights for fp16 cuDNN
 
 
 def make_optimizer(model):
