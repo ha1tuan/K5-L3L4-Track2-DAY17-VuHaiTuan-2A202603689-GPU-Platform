@@ -1,0 +1,11 @@
+{
+  "source": "bench_channels_last.json",
+  "gpu": "Tesla T4",
+  "valid": true,
+  "X_gpu_img_s": 24188.172955815888,
+  "batch": 256,
+  "p50_ms": 8.489395000196964,
+  "p95_ms": 8.92598900009034,
+  "T_cold_s": 0.22561452499985535,
+  "time": 1796150677.4884293
+}
