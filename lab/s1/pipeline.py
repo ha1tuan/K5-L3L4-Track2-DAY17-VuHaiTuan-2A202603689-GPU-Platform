@@ -32,35 +32,57 @@ MEAN, STD = (0.491, 0.482, 0.447), (0.247, 0.243, 0.262)
 
 
 class ParcelImages(torch.utils.data.Dataset):
+    """Raw uint8 32x32 images; resize + normalize happen on the GPU (see ParcelNet)."""
     def __init__(self, split: str):
         d = np.load(DATA / "cifar10k.npz")
-        self.x, self.y = d[f"x_{split}"], d[f"y_{split}"]
-        self.tf = T.Compose([T.ToTensor(), T.Normalize(MEAN, STD)])
+        self.x = torch.from_numpy(d[f"x_{split}"])            # (N, 32, 32, 3) uint8
+        self.y = torch.from_numpy(d[f"y_{split}"]).long()
 
     def __len__(self):
         return len(self.y)
 
-    def __getitem__(self, i):
-        img = Image.fromarray(self.x[i]).resize((IMAGE_SIZE, IMAGE_SIZE), Image.BILINEAR)
-        return self.tf(img), int(self.y[i])
+    def __getitem__(self, idx):                               # idx: a list of indices (one batch)
+        return self.x[idx], self.y[idx]
+
+
+class ParcelNet(torchvision.models.ResNet):
+    """ResNet-18 that accepts raw uint8 NHWC batches and preprocesses them on-device.
+    Same parameter names as torchvision resnet18, so checkpoints stay interchangeable."""
+    def __init__(self, num_classes=10):
+        super().__init__(torchvision.models.resnet.BasicBlock, [2, 2, 2, 2], num_classes=num_classes)
+        self.register_buffer("mean", torch.tensor(MEAN).view(1, 3, 1, 1) * 255, persistent=False)
+        self.register_buffer("std", torch.tensor(STD).view(1, 3, 1, 1) * 255, persistent=False)
+
+    def forward(self, x):
+        if x.dtype == torch.uint8:
+            x = x.permute(0, 3, 1, 2).float()
+            x = F.interpolate(x, size=(IMAGE_SIZE, IMAGE_SIZE), mode="bilinear", align_corners=False)
+            x = x.round_().clamp_(0, 255)                      # PIL returns uint8 after resize
+            x = (x - self.mean) / self.std
+        return super().forward(x)
 
 
 def build_model() -> torch.nn.Module:
-    return torchvision.models.resnet18(num_classes=10)
+    return ParcelNet(num_classes=10)
 
 
 def make_optimizer(model):
     return torch.optim.SGD(model.parameters(), lr=0.05, momentum=0.9, weight_decay=5e-4)
 
 
+def _batched_loader(ds, batch_size, shuffle):
+    base = torch.utils.data.RandomSampler(ds) if shuffle else torch.utils.data.SequentialSampler(ds)
+    sampler = torch.utils.data.BatchSampler(base, batch_size, drop_last=False)
+    # batch_size=None: each sampler item is a whole batch of indices, sliced in one go
+    return torch.utils.data.DataLoader(ds, sampler=sampler, batch_size=None, num_workers=NUM_WORKERS)
+
+
 def train_loader():
-    return torch.utils.data.DataLoader(ParcelImages("train"), batch_size=BATCH_SIZE,
-                                       shuffle=True, num_workers=NUM_WORKERS)
+    return _batched_loader(ParcelImages("train"), BATCH_SIZE, shuffle=True)
 
 
 def infer_loader():
-    return torch.utils.data.DataLoader(ParcelImages("test"), batch_size=INFER_BATCH,
-                                       shuffle=False, num_workers=NUM_WORKERS)
+    return _batched_loader(ParcelImages("test"), INFER_BATCH, shuffle=False)
 
 
 def train_one_epoch(model, opt, loader, device) -> list[float]:
