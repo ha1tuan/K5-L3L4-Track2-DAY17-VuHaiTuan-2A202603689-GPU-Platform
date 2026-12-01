@@ -1,0 +1,71 @@
+# station-ranker: GPU tier (the tier that matters most). Sizing in ../design.yaml.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: station-ranker
+  namespace: voltway
+  labels: {app: station-ranker, tier: gpu}
+spec:
+  replicas: 1                      # KEDA (ranker-keda.yaml) owns 1..3
+  selector:
+    matchLabels: {app: station-ranker}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}   # never drop capacity while a new pod is cold
+  template:
+    metadata:
+      labels: {app: station-ranker, tier: gpu}
+    spec:
+      priorityClassName: serving-high
+      nodeSelector:
+        cloud.google.com/gke-accelerator: nvidia-tesla-t4
+      tolerations:
+        - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: ranker
+          image: registry.example.com/voltway/station-ranker:1.4.0
+          args: ["--batch-max=256", "--batch-window-ms=10", "--dtype=fp16", "--channels-last"]
+          ports:
+            - {name: http, containerPort: 8080}
+            - {name: metrics, containerPort: 9090}
+          env:
+            - {name: MODEL_URI, value: "s3://voltway-models/waittime-ranker/1.4.0"}
+          resources:
+            requests: {cpu: "3", memory: 8Gi, nvidia.com/gpu: 1}
+            limits: {memory: 12Gi, nvidia.com/gpu: 1}
+          startupProbe:                 # image pull + model load: allow up to 120 s before liveness kicks in
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+            failureThreshold: 24
+          readinessProbe:               # /ready returns 200 only after weights are on the GPU AND a warm-up batch ran
+            httpGet: {path: /ready, port: http}
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec: {command: ["sh", "-c", "sleep 10"]}   # drain in-flight batches before SIGTERM
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: station-ranker
+  namespace: voltway
+spec:
+  selector: {app: station-ranker}
+  ports:
+    - {name: http, port: 80, targetPort: http}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: station-ranker
+  namespace: voltway
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: {app: station-ranker}

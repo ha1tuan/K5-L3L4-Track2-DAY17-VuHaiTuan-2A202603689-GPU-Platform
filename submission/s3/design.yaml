@@ -1,0 +1,70 @@
+# Section 3 · machine-readable half of the design. Explanation in DESIGN.md.
+app:
+  name: "VoltWay - gợi ý trạm sạc xe điện cho 200k tài xế tại HCM + Hà Nội"
+  one_line: "Tài xế xe điện gửi vị trí, % pin và điểm đến; app trả về top-5 trạm sạc nên ghé (ít phải đi vòng, còn cổng trống, thời gian chờ dự đoán thấp)."
+load:
+  peak_rps: 600
+  peak_to_avg: 8
+  slo_p95_ms: 300
+  assumption_why: "Hiện chạy cho 1 người (2k tài xế pilot); 100x = 200k tài xế. Giờ cao điểm 17-19h ~20% (40k) đang lái với dẫn đường mở, app làm mới gợi ý mỗi 60-70 s cộng các lượt tìm chủ động -> ~600 req/s. Trung bình cả ngày ~75 req/s (đêm gần như 0) -> peak/avg = 8. SLO 300 ms vì gợi ý hiện trên màn hình dẫn đường, chậm hơn thì tài xế đã đi qua lối rẽ."
+tiers:
+  - name: gateway-orchestrator
+    kind: Deployment
+    bound: io
+    load_share: 1.0
+    per_replica_rps: 150      # asyncio, Semaphore(32), W=0.2 s: 32/0.2*0.98 (S2 w3 async đạt 7.83/8 = 98% hiệu suất)
+    target_util: 0.7
+    replicas_peak: 6          # ceil(600 / (150*0.7)) = ceil(5.71)
+    replicas_min: 2
+    latency_s: 0.2            # toàn bộ thời gian request nằm ở gateway (chờ Redis, traffic API, feature, ranker)
+    in_flight: 120            # 600 * 0.2
+    cold_start_s: 5
+    scale_signal: concurrency
+    gpu: {type: none, per_replica: 0, sharing: none}
+  - name: feature-builder
+    kind: Deployment
+    bound: cpu
+    load_share: 1.0
+    per_replica_rps: 148      # 20 ms Python thuần / request / process -> 50 rps; 4 process * S(4)=2.97 (S2 scale w1)
+    target_util: 0.7
+    replicas_peak: 6          # ceil(600 / (148*0.7)) = ceil(5.79)
+    replicas_min: 1
+    latency_s: 0.025
+    in_flight: 15             # 600 * 0.025
+    cold_start_s: 8
+    scale_signal: queue_depth
+    gpu: {type: none, per_replica: 0, sharing: none}
+  - name: station-ranker
+    kind: Deployment
+    bound: gpu
+    load_share: 1.0
+    per_replica_rps: 483      # X_gpu 24188 item/s (S1, T4, batch 256) / 50 trạm ứng viên mỗi request
+    target_util: 0.6
+    replicas_peak: 3          # ceil(600 / (483*0.6)) = ceil(2.07)
+    replicas_min: 1
+    latency_s: 0.03           # 10 ms cửa sổ gom batch + 8.93 ms p95/batch (S1) + truyền dữ liệu
+    in_flight: 18             # 600 * 0.03
+    cold_start_s: 90          # node có sẵn: pull image ~60 s + load model + warm-up 0.23 s (S1); không tính thời gian bật node mới
+    scale_signal: queue_depth
+    gpu: {type: nvidia-tesla-t4, per_replica: 1, sharing: dedicated}
+evidence:
+  from_s1: {X_gpu_img_s: 24188.172955815888, T_cold_s: 0.22561452499985535}
+  from_s2: {queue_policy_p95_wait_s: 3, cpu_policy_p95_wait_s: 253}
+cost:
+  gpu_hour_usd: 0.53          # giả định: VM 4 vCPU + 1 T4 on-demand, châu Á
+  gpu_hours_per_day_min: 24   # 1 replica cả ngày
+  gpu_hours_per_day_peak: 72  # 3 replica cả ngày (cận trên); lịch thực tế ~46 GPU-giờ
+  usd_per_1k_requests: 0.006  # (46 GPU-h * 0.53 + 360 vCPU-h * 0.04) / 6.48M req/ngày * 1000
+failure_modes:
+  - what: "Dữ liệu trạng thái trạm bị cũ: feed OCPP của một hãng trạm sạc trễ vài phút nên app gợi ý trạm đã hết cổng hoặc đang hỏng."
+    detect: "Metric station_status_age_seconds theo từng hãng (p95 > 120 s), cùng tỉ lệ tài xế bấm 'đến nơi nhưng trạm bận' tăng."
+    respond: "Giảm điểm các trạm có dữ liệu cũ, hiện nhãn 'chưa xác nhận', dùng mô hình dự báo độ trống thay cho trạng thái live; báo đội tích hợp hãng đó."
+  - what: "Hiệu ứng bầy đàn: chiều mưa hoặc trước kỳ nghỉ, hàng nghìn xe pin yếu cùng lúc được gợi ý cùng một trạm đang trống, 15 phút sau trạm đó xếp hàng dài."
+    detect: "Đếm số lượt gợi ý top-1 cho mỗi trạm trong 15 phút gần nhất (Redis) so với số cổng; thời gian chờ thực tế tại trạm vượt dự đoán > 10 phút."
+    respond: "Ranker cộng phạt theo 'giữ chỗ mềm' (số xe đã được gợi ý tới trạm), rải tải sang trạm lân cận; nếu vẫn quá tải thì gợi ý sạc một phần ở trạm gần hơn."
+  - what: "Mất node T4 giờ cao điểm (spot bị thu hồi hoặc lỗi driver): ranker còn 1-2 replica, pod mới cần ~90 s để Ready nên hàng đợi phồng lên."
+    detect: "Độ sâu hàng đợi của ranker > 2 batch (512 item) hoặc p95 gateway > 300 ms; kube event Preempted/NodeNotReady."
+    respond: "Peak 16-20h giữ tối thiểu 2 replica trên node on-demand (lịch scale trước), KEDA scale theo hàng đợi; trong lúc chờ, gateway chuyển sang ranker dự phòng trên CPU (khoảng cách + độ trống, không có mô hình chờ) để vẫn trả kết quả trong SLO."
+  - what: "Mô hình dự đoán thời gian chờ bị lệch sau khi hãng đổi giá sạc hoặc mở trạm mới, gợi ý sai dần mà không có lỗi nào."
+    detect: "MAE giữa thời gian chờ dự đoán và thực tế (theo phiên sạc) tính mỗi giờ; cảnh báo khi tăng > 30% so với tuần trước."
+    respond: "Rollback về phiên bản mô hình trước (model registry), chạy Job huấn luyện lại qua Kueue ban đêm; trạm mới dùng prior theo khu vực cho đến khi đủ dữ liệu."

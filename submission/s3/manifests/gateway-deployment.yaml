@@ -1,0 +1,56 @@
+# gateway-orchestrator: asyncio IO tier. Scaled on in-flight requests, NOT cpu:
+# section 2 showed an IO-bound worker sits at ~15 % CPU while its queue grows (p95 wait 253 s).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway-orchestrator
+  namespace: voltway
+  labels: {app: gateway-orchestrator, tier: io}
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: gateway-orchestrator}
+  template:
+    metadata:
+      labels: {app: gateway-orchestrator, tier: io}
+    spec:
+      containers:
+        - name: gateway
+          image: registry.example.com/voltway/gateway:2.1.0
+          env:
+            - {name: MAX_IN_FLIGHT, value: "32"}          # asyncio.Semaphore(32)
+            - {name: RANKER_URL, value: "http://station-ranker"}
+            - {name: FEATURE_URL, value: "http://feature-builder"}
+            - {name: FALLBACK_CPU_RANKER, value: "true"}
+          ports:
+            - {name: http, containerPort: 8000}
+          resources:
+            requests: {cpu: "1", memory: 512Mi}
+            limits: {memory: 1Gi}
+          readinessProbe:               # ready once Redis + ranker (or fallback) are reachable
+            httpGet: {path: /ready, port: http}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: gateway-orchestrator
+  namespace: voltway
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: gateway-orchestrator
+  minReplicas: 2
+  maxReplicas: 12
+  metrics:
+    - type: Pods
+      pods:
+        metric:
+          name: gateway_in_flight_requests
+        target:
+          type: AverageValue
+          averageValue: "22"           # rho 0.7 of the 32 in-flight slots

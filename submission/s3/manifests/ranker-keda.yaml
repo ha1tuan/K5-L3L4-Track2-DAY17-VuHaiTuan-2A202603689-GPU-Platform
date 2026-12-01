@@ -1,0 +1,38 @@
+# Scale the ranker on WORK WAITING (queue depth), not CPU/GPU utilisation, plus a schedule
+# that pre-warms before the 17-19h peak because a cold pod takes ~90 s (lambda*T_cold = 54k requests).
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: station-ranker
+  namespace: voltway
+spec:
+  scaleTargetRef:
+    name: station-ranker
+  minReplicaCount: 1
+  maxReplicaCount: 6               # 2x the sized peak of 3 for surges
+  pollingInterval: 5
+  cooldownPeriod: 300
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:
+          stabilizationWindowSeconds: 0
+          policies:
+            - {type: Pods, value: 2, periodSeconds: 15}
+        scaleDown:
+          stabilizationWindowSeconds: 300   # longer than T_cold: do not pay the cold start twice
+          policies:
+            - {type: Pods, value: 1, periodSeconds: 120}
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus.monitoring:9090
+        # items waiting for a batch slot; one replica clears ~483 req/s * 0.6 = 290 req/s
+        query: sum(ranker_queue_depth_requests{namespace="voltway"})
+        threshold: "290"
+    - type: cron
+      metadata:
+        timezone: Asia/Ho_Chi_Minh
+        start: 30 16 * * *
+        end: 0 20 * * *
+        desiredReplicas: "2"
