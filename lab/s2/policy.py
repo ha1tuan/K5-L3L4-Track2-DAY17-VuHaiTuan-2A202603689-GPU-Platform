@@ -58,7 +58,23 @@ def policy_queue(obs: Obs, mem: dict) -> int:
       * a burst that lasts less than one cold start
       * scaling down too eagerly, then paying the cold start again
     """
-    raise NotImplementedError("TODO: section 2, stage 6")
+    # 1) arrival rate: what was served last second + how fast the queue grew since last decision
+    prev = mem.get("waiting", obs.waiting)
+    lam = max(0.0, obs.running + (obs.waiting - prev) / DECIDE_EVERY)
+    mem["waiting"] = obs.waiting
+    # 2) workers to keep up with arrivals (10 % headroom) + workers to drain the backlog
+    #    within one decision interval. This is a TOTAL target, so workers still starting
+    #    are already counted by the controller (cur = ready + starting): no double count.
+    want = math.ceil(lam * 1.1 / obs.capacity + obs.waiting / (obs.capacity * DECIDE_EVERY))
+    # 3) scale down only to the highest recommendation of the last cold_s seconds:
+    #    dropping a worker we need again within one cold start costs more than keeping it.
+    current = obs.ready + obs.starting
+    hist = mem.setdefault("recs", [])
+    hist.append((obs.t, want))
+    mem["recs"] = hist = [(t, d) for t, d in hist if obs.t - t <= obs.cold_s]
+    if want < current:
+        want = max(d for _, d in hist)
+    return want
 
 
 POLICIES = {"cpu": policy_cpu, "queue": policy_queue}

@@ -25,14 +25,27 @@ def run_threads(fn, tasks, n):
         return list(ex.map(lambda t: fn(*t), tasks))
 
 
+def _apply(fn, task):
+    # module-level so it can be pickled to a spawned child (a lambda cannot)
+    return fn(*task)
+
+
 def run_processes(fn, tasks, n):
     with ProcessPoolExecutor(max_workers=n) as ex:
-        return list(ex.map(lambda t: fn(*t), tasks))
+        # chunk so each child gets a few tasks per round trip instead of one
+        chunk = max(1, len(tasks) // (n * 4))
+        return list(ex.map(_apply, [fn] * len(tasks), tasks, chunksize=chunk))
 
 
 async def run_async(afn, tasks, n):
     """Run `afn(*task)` coroutines with at most n in flight. Return results in task order."""
-    raise NotImplementedError("TODO: section 2, stage 4")
+    sem = asyncio.Semaphore(n)
+
+    async def one(t):
+        async with sem:
+            return await afn(*t)
+
+    return await asyncio.gather(*(one(t) for t in tasks))   # gather keeps task order
 
 
 RUNNERS = {"sequential": run_sequential, "threads": run_threads, "processes": run_processes}
